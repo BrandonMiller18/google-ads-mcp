@@ -334,6 +334,286 @@ def run_keyword_planner(
             ctx.error(f"An unexpected error occurred: {e}")
         raise
 
+@mcp.tool
+def get_search_term_report(
+    customer_id: str,
+    manager_id: str = "",
+    days: int = 30,
+    min_impressions: int = 5,
+    campaign_id: str = "",
+    ctx: Context = None
+) -> Dict[str, Any]:
+    """Pull search terms data from search_term_view — the actual queries that triggered ads.
+
+    This is the primary source for negative keyword candidates and new keyword
+    opportunities. Returns terms ordered by cost so the highest-spend queries
+    surface first.
+
+    Args:
+        customer_id: The Google Ads customer ID (10 digits, no dashes).
+        manager_id: Optional MCC/manager account ID for managed access.
+        days: Lookback window in days. Supported values: 7, 14, 30, 60, 90.
+            Unsupported values default to 30 with a warning logged.
+        min_impressions: Minimum impressions threshold. Terms with fewer
+            impressions than this value are excluded. Defaults to 5.
+        campaign_id: Optional campaign ID filter. When provided, only search
+            terms from that campaign are returned.
+
+    Returns:
+        Dict containing:
+            - search_terms: list of term-level rows with cost in dollars
+            - total_terms: count of returned rows
+            - filters_applied: echo of the active filter values
+    """
+    SUPPORTED_DAYS = {7, 14, 30, 60, 90}
+    if days not in SUPPORTED_DAYS:
+        if ctx:
+            ctx.info(
+                f"Unsupported days value '{days}'. Supported values are "
+                f"{sorted(SUPPORTED_DAYS)}. Defaulting to 30."
+            )
+        days = 30
+
+    if ctx:
+        ctx.info(
+            f"Fetching search term report for customer {customer_id} "
+            f"(last {days} days, min_impressions={min_impressions})..."
+        )
+
+    if not GOOGLE_ADS_DEVELOPER_TOKEN:
+        raise ValueError("Google Ads Developer Token is not set in environment variables.")
+
+    where_clauses = (
+        f"segments.date DURING LAST_{days}_DAYS\n"
+        f"  AND metrics.impressions >= {min_impressions}"
+    )
+    if campaign_id:
+        where_clauses += f"\n  AND campaign.id = '{campaign_id}'"
+
+    query = f"""SELECT
+  search_term_view.search_term,
+  search_term_view.status,
+  campaign.name,
+  campaign.id,
+  ad_group.name,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.cost_micros,
+  metrics.conversions,
+  metrics.ctr
+FROM search_term_view
+WHERE {where_clauses}
+ORDER BY metrics.cost_micros DESC"""
+
+    try:
+        result = execute_gaql(customer_id, query, manager_id)
+        rows = result.get("results", [])
+
+        if ctx:
+            ctx.info(f"Search term report returned {len(rows)} rows.")
+
+        if not rows:
+            return {
+                "search_terms": [],
+                "total_terms": 0,
+                "filters_applied": {
+                    "days": days,
+                    "min_impressions": min_impressions,
+                    "campaign_id": campaign_id,
+                },
+                "message": "No search terms found for the specified filters.",
+            }
+
+        search_terms = []
+        for row in rows:
+            stv = row.get("searchTermView", {})
+            campaign = row.get("campaign", {})
+            ad_group = row.get("adGroup", {})
+            metrics = row.get("metrics", {})
+            search_terms.append({
+                "search_term": stv.get("searchTerm", ""),
+                "status": stv.get("status", ""),
+                "campaign_name": campaign.get("name", ""),
+                "campaign_id": str(campaign.get("id", "")),
+                "ad_group_name": ad_group.get("name", ""),
+                "impressions": int(metrics.get("impressions", 0)),
+                "clicks": int(metrics.get("clicks", 0)),
+                "cost": round(int(metrics.get("costMicros", 0)) / 1_000_000, 2),
+                "conversions": float(metrics.get("conversions", 0.0)),
+                "ctr": float(metrics.get("ctr", 0.0)),
+            })
+
+        return {
+            "search_terms": search_terms,
+            "total_terms": len(search_terms),
+            "filters_applied": {
+                "days": days,
+                "min_impressions": min_impressions,
+                "campaign_id": campaign_id,
+            },
+        }
+    except Exception as e:
+        if ctx:
+            ctx.error(f"Search term report failed: {str(e)}")
+        raise
+
+
+@mcp.tool
+def get_quality_score_report(
+    customer_id: str,
+    manager_id: str = "",
+    campaign_id: str = "",
+    min_impressions: int = 100,
+    qs_max: int = 10,
+    ctx: Context = None
+) -> Dict[str, Any]:
+    """Pull Quality Score and its three sub-components per keyword from keyword_view.
+
+    Quality Score directly affects Ad Rank and CPC. Surfacing low-QS keywords —
+    especially those with poor ad relevance or landing page experience — is one
+    of the highest-leverage optimizations available.
+
+    The date range is fixed at LAST_30_DAYS. QS is a rolling signal and shorter
+    windows do not produce meaningful scores; this parameter is intentionally not
+    configurable.
+
+    Args:
+        customer_id: The Google Ads customer ID (10 digits, no dashes).
+        manager_id: Optional MCC/manager account ID for managed access.
+        campaign_id: Optional campaign ID filter. When provided, only keywords
+            from that campaign are returned.
+        min_impressions: Minimum impressions threshold applied in GAQL. QS is
+            only meaningful with sufficient impression volume; defaults to 100
+            (higher than the search term tool deliberately).
+        qs_max: Return only keywords with Quality Score <= this value. Defaults
+            to 10, which returns all keywords. Pass 7 to focus on underperformers.
+            Keywords with a null QS (insufficient data) are always included.
+
+    Returns:
+        Dict containing:
+            - keywords: list of keyword-level rows with QS sub-scores as
+              human-readable strings and cost in dollars
+            - total_keywords: count of returned rows after qs_max filter
+            - null_qs_count: number of keywords where quality_score is null
+            - filters_applied: echo of the active filter values
+    """
+    if ctx:
+        ctx.info(
+            f"Fetching quality score report for customer {customer_id} "
+            f"(min_impressions={min_impressions}, qs_max={qs_max})..."
+        )
+
+    if not GOOGLE_ADS_DEVELOPER_TOKEN:
+        raise ValueError("Google Ads Developer Token is not set in environment variables.")
+
+    where_clauses = (
+        "segments.date DURING LAST_30_DAYS\n"
+        f"  AND metrics.impressions >= {min_impressions}"
+    )
+    if campaign_id:
+        where_clauses += f"\n  AND campaign.id = '{campaign_id}'"
+
+    query = f"""SELECT
+  campaign.name,
+  campaign.id,
+  ad_group.name,
+  ad_group_criterion.keyword.text,
+  ad_group_criterion.keyword.match_type,
+  ad_group_criterion.quality_info.quality_score,
+  ad_group_criterion.quality_info.creative_quality_score,
+  ad_group_criterion.quality_info.post_click_quality_score,
+  ad_group_criterion.quality_info.search_predicted_ctr,
+  metrics.impressions,
+  metrics.clicks,
+  metrics.cost_micros,
+  metrics.conversions
+FROM keyword_view
+WHERE {where_clauses}
+ORDER BY ad_group_criterion.quality_info.quality_score ASC"""
+
+    def _map_subscore(value: str) -> str:
+        return {
+            "BELOW_AVERAGE": "below average",
+            "AVERAGE": "average",
+            "ABOVE_AVERAGE": "above average",
+        }.get(value, "unknown")
+
+    try:
+        result = execute_gaql(customer_id, query, manager_id)
+        rows = result.get("results", [])
+
+        if ctx:
+            ctx.info(f"Quality score query returned {len(rows)} rows before qs_max filter.")
+
+        keywords = []
+        null_qs_count = 0
+        for row in rows:
+            campaign = row.get("campaign", {})
+            ad_group = row.get("adGroup", {})
+            criterion = row.get("adGroupCriterion", {})
+            keyword = criterion.get("keyword", {})
+            quality_info = criterion.get("qualityInfo", {})
+            metrics = row.get("metrics", {})
+
+            raw_qs = quality_info.get("qualityScore")
+            quality_score = int(raw_qs) if raw_qs is not None else None
+
+            if quality_score is None:
+                null_qs_count += 1
+            elif quality_score > qs_max:
+                continue
+
+            keywords.append({
+                "keyword_text": keyword.get("text", ""),
+                "match_type": keyword.get("matchType", ""),
+                "campaign_name": campaign.get("name", ""),
+                "campaign_id": str(campaign.get("id", "")),
+                "ad_group_name": ad_group.get("name", ""),
+                "quality_score": quality_score,
+                "ad_relevance": _map_subscore(quality_info.get("creativeQualityScore", "")),
+                "landing_page_experience": _map_subscore(quality_info.get("postClickQualityScore", "")),
+                "expected_ctr": _map_subscore(quality_info.get("searchPredictedCtr", "")),
+                "impressions": int(metrics.get("impressions", 0)),
+                "clicks": int(metrics.get("clicks", 0)),
+                "cost": round(int(metrics.get("costMicros", 0)) / 1_000_000, 2),
+                "conversions": float(metrics.get("conversions", 0.0)),
+            })
+
+        if ctx:
+            ctx.info(
+                f"Quality score report: {len(keywords)} keywords returned "
+                f"({null_qs_count} with null QS)."
+            )
+
+        if not keywords:
+            return {
+                "keywords": [],
+                "total_keywords": 0,
+                "null_qs_count": null_qs_count,
+                "filters_applied": {
+                    "min_impressions": min_impressions,
+                    "qs_max": qs_max,
+                    "campaign_id": campaign_id,
+                },
+                "message": "No keywords found for the specified filters.",
+            }
+
+        return {
+            "keywords": keywords,
+            "total_keywords": len(keywords),
+            "null_qs_count": null_qs_count,
+            "filters_applied": {
+                "min_impressions": min_impressions,
+                "qs_max": qs_max,
+                "campaign_id": campaign_id,
+            },
+        }
+    except Exception as e:
+        if ctx:
+            ctx.error(f"Quality score report failed: {str(e)}")
+        raise
+
+
 @mcp.resource("gaql://reference")
 def gaql_reference() -> str:
     """Google Ads Query Language (GAQL) reference documentation."""
