@@ -12,3 +12,5 @@ google-ads-mcp-server.dxt
 # Google Ads Info
 google_ads_token.json
 client_secret_*.json
+
+.claude
